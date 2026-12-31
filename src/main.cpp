@@ -1,4 +1,4 @@
-// ChunkSched 0.8.0 - nice + affinity adaptif untuk worker thread, tanpa hook
+// ChunkSched 0.8.1 - nice + affinity adaptif untuk worker thread, tanpa hook
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -18,13 +18,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "cs_fix_081.hpp"
+
 extern "C" int __android_log_print(int, const char *, const char *, ...);
 
-#ifndef CONF_DIR
-#define CONF_DIR "/storage/emulated/0/Android/data/org.levimc.launcher/files/mods/ChunkSched/config"
-#endif
-#define CONF_FILE CONF_DIR "/chunksched.conf"
-#define LOG_FILE CONF_DIR "/chunksched.log"
 #define EXPORT extern "C" __attribute__((visibility("default")))
 #define MAXT 256
 #define MAXHOT 8
@@ -41,23 +38,27 @@ static Ch ch[MAXT];
 static Hot hot[MAXHOT];
 static int nch, nhot, ncpu, heat, task_fd = -1;
 static cpu_set_t little, all_cpus;
-static bool has_little, engaged, used_pin;
+static bool has_little, engaged, used_pin, has_thermal;
 static uint64_t first_tick;
-static int used_nice[2];  // nilai nice yang pernah dipakai (normal dan panas)
+static int used_nice[2];
+static char g_conf_path[256] =
+    "/storage/emulated/0/Android/data/org.levimc.launcher/files/mods/ChunkSched/config/chunksched.conf";
+static char g_log_path[256] =
+    "/storage/emulated/0/Android/data/org.levimc.launcher/files/mods/ChunkSched/config/chunksched.log";
 static pthread_t thr;
-static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv;
 static bool running, stopping;
 
 __attribute__((format(printf, 2, 3))) static void say(int level, const char *fmt, ...) {
-  if (level > cfg.log_level) return;  // 0 = hanya error
+  if (level > cfg.log_level) return;
   char msg[400];
   va_list ap;
   va_start(ap, fmt);
   vsnprintf(msg, sizeof msg, fmt, ap);
   va_end(ap);
   __android_log_print(level ? 4 : 6, "ChunkSched", "%s", msg);
-  int fd = open(LOG_FILE, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0664);
+  int fd = open(g_log_path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0664);
   if (fd < 0) return;
   struct stat st;
   if (!fstat(fd, &st) && st.st_size > 128 * 1024 && ftruncate(fd, 0)) { close(fd); return; }
@@ -88,9 +89,18 @@ static ssize_t read_at(int dirfd, const char *path, char *b, size_t n) {
 
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
+static void update_log_path() {
+  snprintf(g_log_path, sizeof g_log_path, "%s", g_conf_path);
+  char *slash = strrchr(g_log_path, '/');
+  if (slash) {
+    snprintf(slash + 1, sizeof(g_log_path) - (size_t)(slash + 1 - g_log_path), "chunksched.log");
+  }
+}
+
 static void load_cfg() {
-  cfg = {1, 3, 400, 215, 155, 2200, 18, 1, 0, 1, 1, 42};
-  FILE *f = fopen(CONF_FILE, "re");
+  cfg = {1, 2, 400, 235, 165, 1600, 22, 1, 0, 1, 1, 42};
+  FILE *f = cs081::open_config(g_conf_path, sizeof g_conf_path);
+  update_log_path();
   if (!f) { say(0, "config tidak terbaca: %s (pakai bawaan)", strerror(errno)); return; }
   static const struct { const char *key; int Cfg::*field; int lo, hi; } keys[] = {
       {"enabled", &Cfg::enabled, 0, 1},       {"nice", &Cfg::nice, 1, 10},
@@ -174,7 +184,6 @@ static void restore_all() {
       sched_setaffinity(ch[i].tid, sizeof(cpu_set_t), &all_cpus);
   }
   nch = 0;
-  // thread yang lahir dari worker mewarisi nice dan affinity-nya
   DIR *d = first_tick ? opendir("/proc/self/task") : NULL;
   while (d) {
     dirent *e = readdir(d);
@@ -210,7 +219,6 @@ static void apply(int tid, const Th &t) {
       first_tick = (uint64_t)((ts.tv_sec + ts.tv_nsec / 1e9) * sysconf(_SC_CLK_TCK));
     }
   }
-  // hanya naikkan dari nice >= 0, dan hormati perubahan dari pihak lain
   if (c->orig >= 0 && t.nice == c->set) {
     int target = want > c->orig ? want : c->orig;
     if (target != c->set && !setpriority(PRIO_PROCESS, tid, target)) {
@@ -242,14 +250,13 @@ static void scan(DIR *d) {
       apply(tid, t);
     }
   }
-  for (int i = 0; i < nch; i++) {  // buang thread mati
+  for (int i = 0; i < nch; i++) {
     Th t;
     if (read_thread(ch[i].tid, &t) && t.start == ch[i].start) ch[keep++] = ch[i];
   }
   nch = keep;
 }
 
-// persentase waktu antre CPU terburuk pada thread utama/render
 static double main_delay(double dt) {
   double worst = 0;
   for (int i = 0; i < nhot; i++) {
@@ -266,131 +273,118 @@ static double main_delay(double dt) {
   return worst;
 }
 
-static int temp_c() {
-  char b[32];
-  if (read_at(AT_FDCWD, "/sys/class/power_supply/battery/temp", b, sizeof b) <= 0 &&
-      read_at(AT_FDCWD, "/sys/class/thermal/thermal_zone0/temp", b, sizeof b) <= 0)
-    return -1;
-  long v = atol(b);
-  return (int)(v >= 1000 ? v / 1000 : v >= 200 ? v / 10 : v);  // mili, per-10, atau derajat
-}
-
 static bool wait_ms(int ms) {
   timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   ts.tv_sec += ms / 1000;
   ts.tv_nsec += (ms % 1000) * 1000000L;
   if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-  pthread_mutex_lock(&mu);
-  while (!stopping && !pthread_cond_timedwait(&cv, &mu, &ts)) {}
+  pthread_mutex_lock(&mtx);
+  while (!stopping && !pthread_cond_timedwait(&cv, &mtx, &ts)) {}
   bool go = !stopping;
-  pthread_mutex_unlock(&mu);
+  pthread_mutex_unlock(&mtx);
   return go;
 }
 
 static uint64_t conf_stamp() {
   struct stat st;
-  if (stat(CONF_FILE, &st)) return 0;
+  if (stat(g_conf_path, &st)) return 0;
   return (uint64_t)st.st_mtim.tv_sec * 1000000000u + st.st_mtim.tv_nsec + st.st_size;
 }
 
-// bisakah nice diturunkan lagi ke 0? kalau tidak, nice tidak boleh diubah
 static bool can_restore() {
   if (setpriority(PRIO_PROCESS, 0, 5)) return false;
-  return !setpriority(PRIO_PROCESS, 0, 0);
+return !setpriority(PRIO_PROCESS, 0, 0);
 }
-
 static void *worker(void *) {
-  pthread_setname_np(pthread_self(), "chunksched");
-  uint64_t stamp = conf_stamp();
-  load_cfg();
-  DIR *d = opendir("/proc/self/task");
-  if (!d) { say(0, "gagal membuka /proc/self/task"); return NULL; }
-  task_fd = dirfd(d);
-  if (!can_restore()) {
-    say(0, "prioritas tidak bisa dipulihkan di perangkat ini, mod berhenti");
-    closedir(d);
-    return NULL;
-  }
-  detect_little();
-  say(1, "v0.8.0 mulai, core LITTLE=%d/%d", has_little ? CPU_COUNT(&little) : 0, ncpu);
-  double last = now(), cpu = proc_cpu(), scanned = 0, checked = 0, busy = last;
-  while (wait_ms(cfg.poll_ms)) {
-    uint64_t s = conf_stamp();
-    if (s && s != stamp) {
-      stamp = s;
-      restore_all();
-      load_cfg();
-      say(1, "config dimuat ulang");
-      checked = 0;
-    }
-    double t = now(), c = proc_cpu(), dt = t - last;
-    if (dt <= 0) continue;
-    double load = (c - cpu) * 100 / dt;
-    last = t;
-    cpu = c;
-    if (!cfg.enabled) {
-      if (engaged) restore_all();
-      continue;
-    }
-    bool rescan = false;
-    if (!cfg.thermal) heat = 0;
-    else if (t - checked >= 3) {
-      checked = t;
-      int temp = temp_c();
-      // histeresis 1 derajat agar tidak bolak-balik
-      int h = temp >= cfg.limit_c || (heat && temp >= cfg.limit_c - 1);
-      if (h != heat) { heat = h; rescan = true; say(1, "suhu %d C, thermal %s", temp, h ? "AKTIF" : "normal"); }
-    }
-    double delay = cfg.spike_pct ? main_delay(dt) : 0;
-    bool spike = cfg.spike_pct && delay >= cfg.spike_pct;
-    if (spike || load > cfg.load_low) busy = t;
-    if (!engaged && (spike || load >= cfg.load_high)) {
-      engaged = rescan = true;
-      busy = t;
-      say(1, "AKTIF: CPU %.0f%%, antre %.0f%%", load, delay);
-    } else if (engaged && !spike && load <= cfg.load_low && (t - busy) * 1000 >= cfg.hold_ms) {
-      restore_all();
-      say(1, "LEPAS: CPU %.0f%%", load);
-    }
-    if (rescan || t - scanned >= (engaged ? 1.0 : 5.0)) {
-      scan(d);
-      scanned = t;
-    }
-  }
-  restore_all();
-  closedir(d);
-  task_fd = -1;
-  return NULL;
+pthread_setname_np(pthread_self(), "chunksched");
+load_cfg();
+uint64_t stamp = conf_stamp();
+DIR *d = opendir("/proc/self/task");
+if (!d) { say(0, "gagal membuka /proc/self/task"); return NULL; }
+task_fd = dirfd(d);
+if (!can_restore()) {
+say(0, "prioritas tidak bisa dipulihkan di perangkat ini, mod berhenti");
+closedir(d);
+return NULL;
 }
-
+detect_little();
+has_thermal = cs081::thermal_init();
+say(1, "v0.8.1 mulai, core LITTLE=%d/%d, thermal=%s",
+has_little ? CPU_COUNT(&little) : 0, ncpu, has_thermal ? "aktif" : "nonaktif");
+double last = now(), cpu = proc_cpu(), scanned = 0, checked = 0, busy = last;
+while (wait_ms(cfg.poll_ms)) {
+uint64_t s = conf_stamp();
+if (s && s != stamp) {
+stamp = s;
+restore_all();
+load_cfg();
+say(1, "config dimuat ulang");
+checked = 0;
+}
+double t = now(), c = proc_cpu(), dt = t - last;
+if (dt <= 0) continue;
+double load = (c - cpu) * 100 / dt;
+last = t;
+cpu = c;
+if (!cfg.enabled) {
+if (engaged) restore_all();
+continue;
+}
+bool rescan = false;
+if (!cfg.thermal || !has_thermal) heat = 0;
+else if (t - checked >= 3) {
+checked = t;
+int temp = cs081::thermal_c();
+if (temp > 0) {
+int h = temp >= cfg.limit_c || (heat && temp >= cfg.limit_c - 1);
+if (h != heat) { heat = h; rescan = true; say(1, "suhu %d C, thermal %s", temp, h ? "AKTIF" : "normal"); }
+}
+}
+double delay = cfg.spike_pct ? main_delay(dt) : 0;
+bool spike = cfg.spike_pct && delay >= cfg.spike_pct;
+if (spike || load > cfg.load_low) busy = t;
+if (!engaged && (spike || load >= cfg.load_high)) {
+engaged = rescan = true;
+busy = t;
+say(1, "AKTIF: CPU %.0f%%, antre %.0f%%", load, delay);
+} else if (engaged && !spike && load <= cfg.load_low && (t - busy) * 1000 >= cfg.hold_ms) {
+restore_all();
+say(1, "LEPAS: CPU %.0f%%", load);
+}
+if (rescan || t - scanned >= (engaged ? 1.0 : 5.0)) {
+scan(d);
+scanned = t;
+}
+}
+restore_all();
+closedir(d);
+task_fd = -1;
+return NULL;
+}
 static void start() {
-  pthread_mutex_lock(&mu);
-  if (!running) {
-    pthread_condattr_t a;
-    pthread_condattr_init(&a);
-    pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
-    pthread_cond_init(&cv, &a);
-    pthread_condattr_destroy(&a);
-    stopping = false;
-    running = !pthread_create(&thr, NULL, worker, NULL);
-  }
-  pthread_mutex_unlock(&mu);
+pthread_mutex_lock(&mtx);
+if (!running) {
+pthread_condattr_t a;
+pthread_condattr_init(&a);
+pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+pthread_cond_init(&cv, &a);
+pthread_condattr_destroy(&a);
+stopping = false;
+running = !pthread_create(&thr, NULL, worker, NULL);
 }
-
+pthread_mutex_unlock(&mtx);
+}
 static void stop() {
-  pthread_mutex_lock(&mu);
-  bool was = running;
-  stopping = true;
-  running = false;
-  if (was) pthread_cond_signal(&cv);
-  pthread_mutex_unlock(&mu);
-  if (was) pthread_join(thr, NULL);
+pthread_mutex_lock(&mtx);
+bool was = running;
+stopping = true;
+running = false;
+if (was) pthread_cond_signal(&cv);
+pthread_mutex_unlock(&mtx);
+if (was) pthread_join(thr, NULL);
 }
-
-__attribute__((constructor)) static void on_load() { start(); }
-
-// untuk loader LeviLauncher
+attribute((constructor)) static void on_load() { start(); }
 EXPORT bool PLMod_Load(void *, const void *) { return true; }
 EXPORT bool PLMod_Enable() { start(); return true; }
 EXPORT bool PLMod_Disable() { stop(); return true; }
