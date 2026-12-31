@@ -161,7 +161,6 @@ static bool read_thread(int tid, Th *t) {
   }
   return false;
 }
-
 static bool is_main_render(const char *n, int tid) {
   return tid == getpid() || strcasestr(n, "main") || strcasestr(n, "render") || strcasestr(n, "glthread");
 }
@@ -294,97 +293,102 @@ static uint64_t conf_stamp() {
 
 static bool can_restore() {
   if (setpriority(PRIO_PROCESS, 0, 5)) return false;
-return !setpriority(PRIO_PROCESS, 0, 0);
+  return !setpriority(PRIO_PROCESS, 0, 0);
 }
+
 static void *worker(void *) {
-pthread_setname_np(pthread_self(), "chunksched");
-load_cfg();
-uint64_t stamp = conf_stamp();
-DIR *d = opendir("/proc/self/task");
-if (!d) { say(0, "gagal membuka /proc/self/task"); return NULL; }
-task_fd = dirfd(d);
-if (!can_restore()) {
-say(0, "prioritas tidak bisa dipulihkan di perangkat ini, mod berhenti");
-closedir(d);
-return NULL;
+  pthread_setname_np(pthread_self(), "chunksched");
+  load_cfg();
+  uint64_t stamp = conf_stamp();
+  DIR *d = opendir("/proc/self/task");
+  if (!d) { say(0, "gagal membuka /proc/self/task"); return NULL; }
+  task_fd = dirfd(d);
+  if (!can_restore()) {
+    say(0, "prioritas tidak bisa dipulihkan di perangkat ini, mod berhenti");
+    closedir(d);
+    return NULL;
+  }
+  detect_little();
+  has_thermal = cs081::thermal_init();
+  say(1, "v0.8.1 mulai, core LITTLE=%d/%d, thermal=%s",
+      has_little ? CPU_COUNT(&little) : 0, ncpu, has_thermal ? "aktif" : "nonaktif");
+  double last = now(), cpu = proc_cpu(), scanned = 0, checked = 0, busy = last;
+  while (wait_ms(cfg.poll_ms)) {
+    uint64_t s = conf_stamp();
+    if (s && s != stamp) {
+      stamp = s;
+      restore_all();
+      load_cfg();
+      say(1, "config dimuat ulang");
+      checked = 0;
+    }
+    double t = now(), c = proc_cpu(), dt = t - last;
+    if (dt <= 0) continue;
+    double load = (c - cpu) * 100 / dt;
+    last = t;
+    cpu = c;
+    if (!cfg.enabled) {
+      if (engaged) restore_all();
+      continue;
+    }
+    bool rescan = false;
+    if (!cfg.thermal || !has_thermal) heat = 0;
+    else if (t - checked >= 3) {
+      checked = t;
+      int temp = cs081::thermal_c();
+      if (temp > 0) {
+        int h = temp >= cfg.limit_c || (heat && temp >= cfg.limit_c - 1);
+        if (h != heat) { heat = h; rescan = true; say(1, "suhu %d C, thermal %s", temp, h ? "AKTIF" : "normal"); }
+      }
+    }
+    double delay = cfg.spike_pct ? main_delay(dt) : 0;
+    bool spike = cfg.spike_pct && delay >= cfg.spike_pct;
+    if (spike || load > cfg.load_low) busy = t;
+    if (!engaged && (spike || load >= cfg.load_high)) {
+      engaged = rescan = true;
+      busy = t;
+      say(1, "AKTIF: CPU %.0f%%, antre %.0f%%", load, delay);
+    } else if (engaged && !spike && load <= cfg.load_low && (t - busy) * 1000 >= cfg.hold_ms) {
+      restore_all();
+      say(1, "LEPAS: CPU %.0f%%", load);
+    }
+    if (rescan || t - scanned >= (engaged ? 1.0 : 5.0)) {
+      scan(d);
+      scanned = t;
+    }
+  }
+  restore_all();
+  closedir(d);
+  task_fd = -1;
+  return NULL;
 }
-detect_little();
-has_thermal = cs081::thermal_init();
-say(1, "v0.8.1 mulai, core LITTLE=%d/%d, thermal=%s",
-has_little ? CPU_COUNT(&little) : 0, ncpu, has_thermal ? "aktif" : "nonaktif");
-double last = now(), cpu = proc_cpu(), scanned = 0, checked = 0, busy = last;
-while (wait_ms(cfg.poll_ms)) {
-uint64_t s = conf_stamp();
-if (s && s != stamp) {
-stamp = s;
-restore_all();
-load_cfg();
-say(1, "config dimuat ulang");
-checked = 0;
-}
-double t = now(), c = proc_cpu(), dt = t - last;
-if (dt <= 0) continue;
-double load = (c - cpu) * 100 / dt;
-last = t;
-cpu = c;
-if (!cfg.enabled) {
-if (engaged) restore_all();
-continue;
-}
-bool rescan = false;
-if (!cfg.thermal || !has_thermal) heat = 0;
-else if (t - checked >= 3) {
-checked = t;
-int temp = cs081::thermal_c();
-if (temp > 0) {
-int h = temp >= cfg.limit_c || (heat && temp >= cfg.limit_c - 1);
-if (h != heat) { heat = h; rescan = true; say(1, "suhu %d C, thermal %s", temp, h ? "AKTIF" : "normal"); }
-}
-}
-double delay = cfg.spike_pct ? main_delay(dt) : 0;
-bool spike = cfg.spike_pct && delay >= cfg.spike_pct;
-if (spike || load > cfg.load_low) busy = t;
-if (!engaged && (spike || load >= cfg.load_high)) {
-engaged = rescan = true;
-busy = t;
-say(1, "AKTIF: CPU %.0f%%, antre %.0f%%", load, delay);
-} else if (engaged && !spike && load <= cfg.load_low && (t - busy) * 1000 >= cfg.hold_ms) {
-restore_all();
-say(1, "LEPAS: CPU %.0f%%", load);
-}
-if (rescan || t - scanned >= (engaged ? 1.0 : 5.0)) {
-scan(d);
-scanned = t;
-}
-}
-restore_all();
-closedir(d);
-task_fd = -1;
-return NULL;
-}
+
 static void start() {
-pthread_mutex_lock(&mtx);
-if (!running) {
-pthread_condattr_t a;
-pthread_condattr_init(&a);
-pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
-pthread_cond_init(&cv, &a);
-pthread_condattr_destroy(&a);
-stopping = false;
-running = !pthread_create(&thr, NULL, worker, NULL);
+  pthread_mutex_lock(&mtx);
+  if (!running) {
+    pthread_condattr_t a;
+    pthread_condattr_init(&a);
+    pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+    pthread_cond_init(&cv, &a);
+    pthread_condattr_destroy(&a);
+    stopping = false;
+    running = !pthread_create(&thr, NULL, worker, NULL);
+  }
+  pthread_mutex_unlock(&mtx);
 }
-pthread_mutex_unlock(&mtx);
-}
+
 static void stop() {
-pthread_mutex_lock(&mtx);
-bool was = running;
-stopping = true;
-running = false;
-if (was) pthread_cond_signal(&cv);
-pthread_mutex_unlock(&mtx);
-if (was) pthread_join(thr, NULL);
+  pthread_mutex_lock(&mtx);
+  bool was = running;
+  stopping = true;
+  running = false;
+  if (was) pthread_cond_signal(&cv);
+  pthread_mutex_unlock(&mtx);
+  if (was) pthread_join(thr, NULL);
 }
-attribute((constructor)) static void on_load() { start(); }
+
+__attribute__((constructor)) static void on_load() { start(); }
+
 EXPORT bool PLMod_Load(void *, const void *) { return true; }
 EXPORT bool PLMod_Enable() { start(); return true; }
 EXPORT bool PLMod_Disable() { stop(); return true; }
