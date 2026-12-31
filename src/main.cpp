@@ -1,4 +1,4 @@
-// ChunkSched 0.8.2 - nice + affinity adaptif untuk worker thread, tanpa hook
+// ChunkSched 0.8.3 - nice + affinity adaptif untuk worker thread, tanpa hook
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -23,7 +23,7 @@ extern "C" int __android_log_print(int, const char *, const char *, ...);
 
 #define EXPORT extern "C" __attribute__((visibility("default")))
 #define MAXT 256
-#define MAXHOT 8
+#define MAXHOT 16
 
 struct Cfg {
   int enabled, nice, poll_ms, load_high, load_low, hold_ms, spike_pct, protect_io, log_level,
@@ -43,9 +43,9 @@ static Ch ch[MAXT];
 static Hot hot[MAXHOT];
 static int nch, nhot, ncpu, heat, task_fd = -1;
 static cpu_set_t little, all_cpus;
-static bool has_little, engaged, used_pin, thermal_dead;
+static bool has_little, engaged, used_pin, thermal_dead, overload;
 static uint64_t first_tick;
-static int used_nice[2];
+static uint32_t used_nice;  // bit n = mod pernah memberi nice n
 static char g_mod_root[384], g_conf_path[512], g_log_path[512];
 static pthread_t thr;
 static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
@@ -101,10 +101,10 @@ static void update_log_path() {
 
 static const char DEFAULT_CONF[] =
     "enabled=1\n"
-    "nice=2\n"
+    "nice=3\n"
     "poll_ms=400\n"
-    "load_high=235\n"
-    "load_low=165\n"
+    "load_high=250\n"
+    "load_low=170\n"
     "hold_ms=1600\n"
     "spike_pct=22\n"
     "protect_io=1\n"
@@ -157,7 +157,7 @@ static void resolve_config() {
 }
 
 static void load_cfg() {
-  cfg = {1, 2, 400, 235, 165, 1600, 22, 1, 0, 1, 1, 42};
+  cfg = {1, 3, 400, 250, 170, 1600, 22, 1, 0, 1, 1, 42};
   resolve_config();
   update_log_path();
   FILE *f = fopen(g_conf_path, "re");
@@ -245,26 +245,50 @@ static bool read_thread(int tid, Th *t) {
   }
   return false;
 }
-static bool is_main_render(const char *n, int tid) {
-  return tid == getpid() || strcasestr(n, "main") || strcasestr(n, "render") || strcasestr(n, "glthread");
+template <size_t N> static bool has_any(const char *name, const char *const (&keys)[N]) {
+  for (const char *k : keys)
+    if (strcasestr(name, k)) return true;
+  return false;
 }
 
-static bool is_worker(const char *n, int tid) {
-  if (tid == gettid() || is_main_render(n, tid)) return false;
+static bool is_main_render(const char *n, int tid) {
+  static const char *const keys[] = {"main", "render", "glthread", "rhi", "vulkan",
+                                     "gfx", "bgfx", "shader", "swapchain", "present"};
+  return tid == getpid() || has_any(n, keys);
+}
+
+// 0 = jangan disentuh, 1 = worker umum, 2 = worker berat (chunk/terrain)
+static int worker_tier(const char *n, int tid) {
+  static const char *const ignored[] = {"audio", "opensl", "aaudio", "raknet", "binder", "jit",
+                                        "heaptask", "finalizer", "hwui", "mali", "adreno"};
+  static const char *const heavy[] = {"chunk", "gen", "terrain", "light"};
+  static const char *const general[] = {"worker", "task", "pool"};
+  if (tid == gettid() || has_any(n, ignored) || is_main_render(n, tid)) return 0;
   if (cfg.protect_io && (strstr(n, "IO") || strcasestr(n, "save") || strcasestr(n, "leveldb")))
-    return false;
-  return strcasestr(n, "worker") || strcasestr(n, "chunk") || strcasestr(n, "task") ||
-         strcasestr(n, "pool");
+    return 0;
+  return has_any(n, heavy) ? 2 : has_any(n, general) ? 1 : 0;
+}
+
+static void restore_one(const Ch &c, const Th &t) {
+  if (t.nice == c.set && t.nice != c.orig && setpriority(PRIO_PROCESS, c.tid, c.orig))
+    say(0, "gagal mengembalikan nice %s: %s", t.name, strerror(errno));
+  if (c.pinned && sched_setaffinity(c.tid, sizeof(cpu_set_t), &c.mask))
+    sched_setaffinity(c.tid, sizeof(cpu_set_t), &all_cpus);
+}
+
+// Thread baru mewarisi nice/affinity induknya; batalkan warisan dari mod.
+static void undo_inherited(int tid, const Th &t) {
+  if (!first_tick || t.start < first_tick) return;
+  if (t.nice > 0 && (used_nice >> t.nice & 1)) setpriority(PRIO_PROCESS, tid, 0);
+  cpu_set_t m;
+  if (used_pin && !sched_getaffinity(tid, sizeof m, &m) && CPU_EQUAL(&m, &little))
+    sched_setaffinity(tid, sizeof(cpu_set_t), &all_cpus);
 }
 
 static void restore_all() {
   for (int i = 0; i < nch; i++) {
     Th t;
-    if (!read_thread(ch[i].tid, &t) || t.start != ch[i].start) continue;
-    if (t.nice == ch[i].set && t.nice != ch[i].orig && setpriority(PRIO_PROCESS, ch[i].tid, ch[i].orig))
-      say(0, "gagal mengembalikan nice %s: %s", t.name, strerror(errno));
-    if (ch[i].pinned && sched_setaffinity(ch[i].tid, sizeof(cpu_set_t), &ch[i].mask))
-      sched_setaffinity(ch[i].tid, sizeof(cpu_set_t), &all_cpus);
+    if (read_thread(ch[i].tid, &t) && t.start == ch[i].start) restore_one(ch[i], t);
   }
   nch = 0;
   DIR *d = first_tick ? opendir("/proc/self/task") : NULL;
@@ -273,20 +297,27 @@ static void restore_all() {
     if (!e) break;
     int tid = atoi(e->d_name);
     Th t;
-    if (tid <= 0 || tid == gettid() || !read_thread(tid, &t) || t.start < first_tick) continue;
-    if (t.nice > 0 && (t.nice == used_nice[0] || t.nice == used_nice[1])) setpriority(PRIO_PROCESS, tid, 0);
-    cpu_set_t m;
-    if (used_pin && !sched_getaffinity(tid, sizeof m, &m) && CPU_EQUAL(&m, &little))
-      sched_setaffinity(tid, sizeof(cpu_set_t), &all_cpus);
+    if (tid > 0 && tid != gettid() && read_thread(tid, &t)) undo_inherited(tid, t);
   }
   if (d) closedir(d);
   first_tick = 0;
   engaged = used_pin = false;
-  used_nice[0] = used_nice[1] = 0;
+  used_nice = 0;
 }
 
-static void apply(int tid, const Th &t) {
-  int want = cfg.nice + (heat ? 2 : 0);
+// Lepas thread yang sudah dilacak tetapi namanya berubah jadi bukan worker.
+static void release(int tid, const Th &t) {
+  for (int i = 0; i < nch; i++)
+    if (ch[i].tid == tid && ch[i].start == t.start) {
+      restore_one(ch[i], t);
+      ch[i] = ch[--nch];
+      return;
+    }
+}
+
+static void apply(int tid, const Th &t, int tier) {
+  int want = cfg.nice + (tier == 2 ? 2 : 0) + (heat ? 2 : 0);
+  if (want > 15) want = 15;
   Ch *c = NULL;
   for (int i = 0; i < nch; i++)
     if (ch[i].tid == tid && ch[i].start == t.start) c = &ch[i];
@@ -295,6 +326,10 @@ static void apply(int tid, const Th &t) {
     c = &ch[nch];
     *c = Ch{t.start, tid, t.nice, t.nice, false, {}};
     if (sched_getaffinity(tid, sizeof(cpu_set_t), &c->mask)) c->mask = all_cpus;
+    if (first_tick && t.start >= first_tick) {  // nilai warisan bukan nilai asli
+      if (t.nice > 0 && (used_nice >> t.nice & 1)) c->orig = 0;
+      if (used_pin && CPU_EQUAL(&c->mask, &little)) { c->mask = all_cpus; c->pinned = true; }
+    }
     nch++;
     if (!first_tick) {
       timespec ts;
@@ -306,12 +341,16 @@ static void apply(int tid, const Th &t) {
     int target = want > c->orig ? want : c->orig;
     if (target != c->set && !setpriority(PRIO_PROCESS, tid, target)) {
       c->set = target;
-      if (target != c->orig) used_nice[heat] = target;
-      say(2, "nice %d: %s (%d)", target, t.name, tid);
+      if (target != c->orig) used_nice |= 1u << target;
+      say(2, "nice %d tier %d: %s (%d)", target, tier, t.name, tid);
     }
   }
-  if (cfg.pin && has_little && !sched_setaffinity(tid, sizeof(cpu_set_t), &little))
-    c->pinned = used_pin = true;
+  if (cfg.pin && has_little && (heat || (overload && tier == 2))) {
+    if (!sched_setaffinity(tid, sizeof(cpu_set_t), &little)) c->pinned = used_pin = true;
+  } else if (c->pinned && (!sched_setaffinity(tid, sizeof(cpu_set_t), &c->mask) ||
+                           !sched_setaffinity(tid, sizeof(cpu_set_t), &all_cpus))) {
+    c->pinned = false;
+  }
 }
 
 static void scan(DIR *d) {
@@ -324,13 +363,19 @@ static void scan(DIR *d) {
     int tid = atoi(e->d_name);
     Th t;
     if (tid <= 0 || !read_thread(tid, &t)) continue;
-    if (is_main_render(t.name, tid) && nhot < MAXHOT) {
+    int tier = worker_tier(t.name, tid);
+    if (tier) {
+      if (engaged) apply(tid, t, tier);
+      continue;
+    }
+    release(tid, t);
+    if (!is_main_render(t.name, tid)) continue;
+    undo_inherited(tid, t);
+    if (nhot < MAXHOT) {
       hot[nhot] = {UINT64_MAX, tid};
       for (int i = 0; i < nold; i++)
         if (old[i].tid == tid) hot[nhot].wait = old[i].wait;
       nhot++;
-    } else if (engaged && is_worker(t.name, tid)) {
-      apply(tid, t);
     }
   }
   for (int i = 0; i < nch; i++) {
@@ -393,7 +438,7 @@ static void *worker(void *) {
     return NULL;
   }
   detect_little();
-  say(1, "v0.8.2 mulai, core LITTLE=%d/%d, thermal=%s",
+  say(1, "v0.8.3 mulai, core LITTLE=%d/%d, thermal=%s",
       has_little ? CPU_COUNT(&little) : 0, ncpu, cfg.thermal && !thermal_dead ? "aktif" : "nonaktif");
   double last = now(), cpu = proc_cpu(), scanned = 0, checked = 0, busy = last;
   while (wait_ms(cfg.poll_ms)) {
@@ -428,6 +473,9 @@ static void *worker(void *) {
         if (h != heat) { heat = h; rescan = true; say(1, "suhu %d C, thermal %s", temp, h ? "AKTIF" : "normal"); }
       }
     }
+    // masuk di load_high+60, keluar di bawah load_high+30 supaya pin tidak bolak-balik
+    bool over = load >= cfg.load_high + (overload ? 30 : 60);
+    if (over != overload) { overload = over; rescan = true; }
     double delay = cfg.spike_pct ? main_delay(dt) : 0;
     bool spike = cfg.spike_pct && delay >= cfg.spike_pct;
     if (spike || load > cfg.load_low) busy = t;
