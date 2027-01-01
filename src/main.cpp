@@ -1,4 +1,4 @@
-// ChunkSched 0.9.2 - nice + affinity adaptif untuk thread render dan worker, tanpa hook
+// ChunkSched 0.9.3 - nice + affinity adaptif untuk thread render dan worker, tanpa hook
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -24,6 +24,7 @@ extern "C" int __android_log_print(int, const char *, const char *, ...);
 #define EXPORT extern "C" __attribute__((visibility("default")))
 #define MAXT 256
 #define MAXHOT 32
+#define MAXREM 32
 #define FREEZE_NICE 14
 #define BURST_S 0.4      // lama freeze worker berat setelah lonjakan antrean
 #define BURST_GAP_S 0.8  // jeda minimum sebelum freeze lagi, supaya chunk tidak macet terus
@@ -40,6 +41,7 @@ struct Cfg {
 struct Ch { uint64_t start; int tid, orig, set, tier; bool pinned; cpu_set_t mask; };
 struct Hot { uint64_t wait, cpu; int tid; };
 struct Snap { uint64_t start, cpu; int tid; };
+struct Rem { uint64_t start; int tid; };
 // sama dengan PLModInfo di preloader LeviLauncher (pl/legacy/LegacyMod.h)
 struct ModInfo {
   uint32_t size;
@@ -60,6 +62,11 @@ static double smooth_usage, profile_until;  // EMA pemakaian CPU render, batas t
 static uint64_t first_tick;
 static Snap snap[MAXSNAP];
 static int nsnap;
+// Worker streaming yang pernah terlihat bernama "Streaming Pool"/"Chunk". Bedrock 1.26.71.1
+// kemudian menamai ulang mereka jadi "Thread-<n>", jadi identitasnya (tid, start) diingat
+// di sini dan tidak ikut dihapus oleh restore_all().
+static Rem remembered_workers[MAXREM];
+static int nrem, rem_next;
 static double snap_at;  // 0 = belum ada titik awal laporan
 static uint32_t used_nice, used_boost;  // bit n = mod pernah memberi nice n / -n
 static char g_mod_root[384], g_conf_path[512], g_log_path[512];
@@ -117,8 +124,8 @@ static void update_log_path() {
 
 static const char DEFAULT_CONF[] =
     "enabled=1\n"
-    "nice=4\n"
-    "render_nice=-2\n"
+    "nice=3\n"
+    "render_nice=0\n"
     "poll_ms=500\n"
     "load_high=235\n"
     "load_low=160\n"
@@ -127,9 +134,9 @@ static const char DEFAULT_CONF[] =
     "freeze_on_spike=0\n"
     "protect_io=1\n"
     "pin_little_cores=1\n"
-    "pin_render_big_cores=0\n"
-    "thermal_guard=1\n"
-    "thermal_limit_c=42\n"
+    "pin_render_big_cores=1\n"
+    "thermal_guard=0\n"
+    "thermal_limit_c=45\n"
     "log_level=0\n";
 
 // <mod_dir>: folder mod dari launcher; kalau tidak ada, folder tempat .so berada.
@@ -176,7 +183,7 @@ static void resolve_config() {
 }
 
 static void load_cfg() {
-  cfg = {1, 4, -2, 500, 235, 160, 2000, 20, 0, 1, 0, 1, 0, 1, 42};
+  cfg = {1, 3, 0, 500, 235, 160, 2000, 20, 0, 1, 0, 1, 1, 0, 45};
   resolve_config();
   update_log_path();
   FILE *f = fopen(g_conf_path, "re");
@@ -281,21 +288,59 @@ template <size_t N> static bool has_any(const char *name, const char *const (&ke
   return false;
 }
 
+// Thread utama proses (tid == pid) milik launcher, bukan thread render Minecraft
+// ("MINECRAFT MAIN"), jadi tidak pernah dianggap render. Begitu juga thread milik launcher
+// dan RenderThread UI Android.
 static bool is_main_render(const char *n, int tid) {
+  static const char *const launcher[] = {"levimc", "launcher", "RenderThread"};
   static const char *const keys[] = {"main", "render", "glthread", "rhi", "vulkan",
                                      "gfx", "bgfx", "shader", "swapchain", "present"};
-  return tid == getpid() || has_any(n, keys);
+  if (tid == getpid() || has_any(n, launcher)) return false;
+  return has_any(n, keys);
 }
 
-// 0 = jangan disentuh, 1 = worker umum, 2 = worker berat (chunk/terrain)
-static int worker_tier(const char *n, int tid) {
+static bool is_remembered(int tid, uint64_t start) {
+  for (int i = 0; i < nrem; i++)
+    if (remembered_workers[i].tid == tid && remembered_workers[i].start == start) return true;
+  return false;
+}
+
+// Catat thread streaming. Kalau tabel penuh, pakai slot thread yang sudah mati lebih dulu,
+// baru menimpa yang tertua, supaya 4 worker streaming tidak tergusur thread "Chunk" sesaat.
+static void remember_worker(int tid, uint64_t start) {
+  if (is_remembered(tid, start)) return;
+  if (nrem < MAXREM) {
+    remembered_workers[nrem++] = {start, tid};
+    return;
+  }
+  for (int i = 0; i < nrem; i++) {
+    Th t;
+    if (!read_thread(remembered_workers[i].tid, &t) || t.start != remembered_workers[i].start) {
+      remembered_workers[i] = {start, tid};
+      return;
+    }
+  }
+  remembered_workers[rem_next] = {start, tid};
+  rem_next = (rem_next + 1) % MAXREM;
+}
+
+// 0 = jangan disentuh, 1 = worker umum, 2 = worker berat (chunk/terrain/streaming)
+static int worker_tier(const char *n, int tid, uint64_t start) {
   static const char *const ignored[] = {"audio", "opensl", "aaudio", "raknet", "binder", "jit",
-                                        "heaptask", "finalizer", "hwui", "mali", "adreno"};
+                                        "heaptask", "finalizer", "hwui", "mali", "adreno",
+                                        "okhttp", "asynctask"};
+  static const char *const streaming[] = {"streaming pool", "chunk"};
   static const char *const heavy[] = {"chunk", "gen", "terrain", "light"};
   static const char *const general[] = {"worker", "task", "pool"};
-  if (tid == gettid() || has_any(n, ignored) || is_main_render(n, tid)) return 0;
+  if (tid == gettid() || tid == getpid() || has_any(n, ignored) || is_main_render(n, tid))
+    return 0;
   if (cfg.protect_io && (strstr(n, "IO") || strcasestr(n, "save") || strcasestr(n, "leveldb")))
     return 0;
+  if (has_any(n, streaming)) {
+    remember_worker(tid, start);
+    return 2;
+  }
+  if (is_remembered(tid, start)) return 2;  // sudah ganti nama, mis. "Thread-12"
   return has_any(n, heavy) ? 2 : has_any(n, general) ? 1 : 0;
 }
 
@@ -436,7 +481,7 @@ static void scan(DIR *d) {
     int tid = atoi(e->d_name);
     Th t;
     if (tid <= 0 || !read_thread(tid, &t)) continue;
-    int tier = worker_tier(t.name, tid);
+    int tier = worker_tier(t.name, tid, t.start);
     bool render = !tier && is_main_render(t.name, tid);
     if (render && nhot < MAXHOT) {
       hot[nhot] = {UINT64_MAX, UINT64_MAX, tid};
@@ -515,7 +560,7 @@ static void report_top(DIR *d, double t) {
     say(2, "top %d dari %d thread, %.0f dtk terakhir (100%% = 1 core):", ntop, total, dt);
     for (int i = 0; i < ntop; i++) {
       const Row &r = top[i];
-      int tier = worker_tier(r.th.name, r.tid);
+      int tier = worker_tier(r.th.name, r.tid, r.th.start);
       const char *role = tier == 2 ? "berat" : tier ? "worker"
                          : is_main_render(r.th.name, r.tid) ? "render" : "tidak disentuh";
       say(2, "top: %3.0f%% %s (%d) core %d nice %d, %s", r.pct, r.th.name, r.tid, r.th.core,
@@ -571,7 +616,7 @@ static void *worker(void *) {
     return NULL;
   }
   detect_cores();
-  say(1, "v0.9.2 mulai, core LITTLE=%d big=%d/%d, thermal=%s",
+  say(1, "v0.9.3 mulai, core LITTLE=%d big=%d/%d, thermal=%s",
       has_little ? CPU_COUNT(&little) : 0, has_big ? CPU_COUNT(&big) : 0, ncpu,
       cfg.thermal && !thermal_dead ? "aktif" : "nonaktif");
   double last = now(), cpu = proc_cpu(), scanned = 0, checked = 0, busy = last;
