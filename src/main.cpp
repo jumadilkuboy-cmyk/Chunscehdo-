@@ -1,4 +1,4 @@
-// ChunkSched 0.9.1 - nice + affinity adaptif untuk thread render dan worker, tanpa hook
+// ChunkSched 0.9.2 - nice + affinity adaptif untuk thread render dan worker, tanpa hook
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -28,6 +28,9 @@ extern "C" int __android_log_print(int, const char *, const char *, ...);
 #define BURST_S 0.4      // lama freeze worker berat setelah lonjakan antrean
 #define BURST_GAP_S 0.8  // jeda minimum sebelum freeze lagi, supaya chunk tidak macet terus
 #define PROFILE_DWELL_S 1.5  // lama minimum sebuah profil bertahan setelah berganti
+#define MAXSNAP 512
+#define TOPN 10
+#define TOP_EVERY_S 10  // jarak antar laporan thread tersibuk (log_level=2)
 
 struct Cfg {
   int enabled, nice, render_nice, poll_ms, load_high, load_low, hold_ms, spike_pct, freeze,
@@ -36,6 +39,7 @@ struct Cfg {
 // tier: 0 = thread utama/render, 1 = worker umum, 2 = worker berat
 struct Ch { uint64_t start; int tid, orig, set, tier; bool pinned; cpu_set_t mask; };
 struct Hot { uint64_t wait, cpu; int tid; };
+struct Snap { uint64_t start, cpu; int tid; };
 // sama dengan PLModInfo di preloader LeviLauncher (pl/legacy/LegacyMod.h)
 struct ModInfo {
   uint32_t size;
@@ -54,6 +58,9 @@ static bool overload, render_bound, loading;
 static double burst_end, burst_ready;  // burst_end 0 = tidak sedang freeze
 static double smooth_usage, profile_until;  // EMA pemakaian CPU render, batas tahan profil
 static uint64_t first_tick;
+static Snap snap[MAXSNAP];
+static int nsnap;
+static double snap_at;  // 0 = belum ada titik awal laporan
 static uint32_t used_nice, used_boost;  // bit n = mod pernah memberi nice n / -n
 static char g_mod_root[384], g_conf_path[512], g_log_path[512];
 static pthread_t thr;
@@ -241,7 +248,7 @@ static int thermal_c() {
   return 0;
 }
 
-struct Th { uint64_t start, cpu; int nice; char name[16]; };  // cpu = utime + stime
+struct Th { uint64_t start, cpu; int nice, core; char name[16]; };  // cpu = utime + stime
 
 static bool read_thread(int tid, Th *t) {
   char p[32], b[512];
@@ -256,14 +263,17 @@ static bool read_thread(int tid, Th *t) {
   char *s = z + 2;
   t->cpu = 0;
   t->nice = 0;
+  t->core = -1;  // core terakhir tempat thread berjalan
+  bool ok = false;
   for (int field = 3; s && *s; field++) {
     if (field == 14 || field == 15) t->cpu += strtoull(s, NULL, 10);
     else if (field == 19) t->nice = atoi(s);
-    else if (field == 22) { t->start = strtoull(s, NULL, 10); return true; }
+    else if (field == 22) { t->start = strtoull(s, NULL, 10); ok = true; }
+    else if (field == 39) { t->core = atoi(s); break; }
     s = strchr(s, ' ');
     if (s) s++;
   }
-  return false;
+  return ok;
 }
 template <size_t N> static bool has_any(const char *name, const char *const (&keys)[N]) {
   for (const char *k : keys)
@@ -474,6 +484,49 @@ static void sample_render(double dt, double *delay, double *usage) {
   }
 }
 
+// Diagnosa: thread paling sibuk sejak laporan sebelumnya, cocok atau tidak dengan mod.
+// Hanya membaca; tidak mengubah apa pun.
+static void report_top(DIR *d, double t) {
+  static Snap next[MAXSNAP];
+  struct Row { double pct; int tid; Th th; } top[TOPN];
+  int ntop = 0, nnext = 0, total = 0;
+  double dt = t - snap_at, hz = (double)sysconf(_SC_CLK_TCK);
+  rewinddir(d);
+  while (dirent *e = readdir(d)) {
+    int tid = atoi(e->d_name);
+    Th th;
+    if (tid <= 0 || !read_thread(tid, &th)) continue;
+    total++;
+    if (nnext < MAXSNAP) next[nnext++] = {th.start, th.cpu, tid};
+    if (!snap_at) continue;  // putaran pertama hanya mencatat titik awal
+    uint64_t before = 0;     // thread baru: seluruh CPU-nya terpakai di jendela ini
+    for (int i = 0; i < nsnap; i++)
+      if (snap[i].tid == tid && snap[i].start == th.start) { before = snap[i].cpu; break; }
+    double pct = th.cpu >= before ? (th.cpu - before) * 100 / hz / dt : 0;
+    if (pct < 1) continue;
+    int i = ntop;
+    while (i > 0 && top[i - 1].pct < pct) i--;
+    if (i == TOPN) continue;
+    if (ntop < TOPN) ntop++;
+    memmove(&top[i + 1], &top[i], (size_t)(ntop - 1 - i) * sizeof top[0]);
+    top[i] = {pct, tid, th};
+  }
+  if (snap_at) {
+    say(2, "top %d dari %d thread, %.0f dtk terakhir (100%% = 1 core):", ntop, total, dt);
+    for (int i = 0; i < ntop; i++) {
+      const Row &r = top[i];
+      int tier = worker_tier(r.th.name, r.tid);
+      const char *role = tier == 2 ? "berat" : tier ? "worker"
+                         : is_main_render(r.th.name, r.tid) ? "render" : "tidak disentuh";
+      say(2, "top: %3.0f%% %s (%d) core %d nice %d, %s", r.pct, r.th.name, r.tid, r.th.core,
+          r.th.nice, role);
+    }
+  }
+  memcpy(snap, next, (size_t)nnext * sizeof snap[0]);
+  nsnap = nnext;
+  snap_at = t;
+}
+
 static bool wait_ms(int ms) {
   timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -518,7 +571,7 @@ static void *worker(void *) {
     return NULL;
   }
   detect_cores();
-  say(1, "v0.9.1 mulai, core LITTLE=%d big=%d/%d, thermal=%s",
+  say(1, "v0.9.2 mulai, core LITTLE=%d big=%d/%d, thermal=%s",
       has_little ? CPU_COUNT(&little) : 0, has_big ? CPU_COUNT(&big) : 0, ncpu,
       cfg.thermal && !thermal_dead ? "aktif" : "nonaktif");
   double last = now(), cpu = proc_cpu(), scanned = 0, checked = 0, busy = last;
@@ -543,6 +596,9 @@ static void *worker(void *) {
       double load = (c - cpu) * 100 / dt;
       last = t;
       cpu = c;
+      // sebelum cek enabled, supaya bisa dibandingkan dengan mod dimatikan
+      if (cfg.log_level < 2) snap_at = 0;
+      else if (!snap_at || t - snap_at >= TOP_EVERY_S) report_top(d, t);
       if (!cfg.enabled) {
         if (engaged) restore_all();
         continue;
