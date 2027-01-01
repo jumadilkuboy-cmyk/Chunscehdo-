@@ -1,4 +1,4 @@
-// ChunkSched 0.9.0 - nice + affinity adaptif untuk thread render dan worker, tanpa hook
+// ChunkSched 0.9.1 - nice + affinity adaptif untuk thread render dan worker, tanpa hook
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -27,6 +27,7 @@ extern "C" int __android_log_print(int, const char *, const char *, ...);
 #define FREEZE_NICE 14
 #define BURST_S 0.4      // lama freeze worker berat setelah lonjakan antrean
 #define BURST_GAP_S 0.8  // jeda minimum sebelum freeze lagi, supaya chunk tidak macet terus
+#define PROFILE_DWELL_S 1.5  // lama minimum sebuah profil bertahan setelah berganti
 
 struct Cfg {
   int enabled, nice, render_nice, poll_ms, load_high, load_low, hold_ms, spike_pct, freeze,
@@ -51,6 +52,7 @@ static cpu_set_t little, big, all_cpus;
 static bool has_little, has_big, engaged, used_pin, used_big, thermal_dead;
 static bool overload, render_bound, loading;
 static double burst_end, burst_ready;  // burst_end 0 = tidak sedang freeze
+static double smooth_usage, profile_until;  // EMA pemakaian CPU render, batas tahan profil
 static uint64_t first_tick;
 static uint32_t used_nice, used_boost;  // bit n = mod pernah memberi nice n / -n
 static char g_mod_root[384], g_conf_path[512], g_log_path[512];
@@ -108,17 +110,17 @@ static void update_log_path() {
 
 static const char DEFAULT_CONF[] =
     "enabled=1\n"
-    "nice=6\n"
+    "nice=4\n"
     "render_nice=-2\n"
-    "poll_ms=300\n"
-    "load_high=200\n"
-    "load_low=140\n"
-    "hold_ms=2200\n"
-    "spike_pct=15\n"
-    "freeze_on_spike=1\n"
+    "poll_ms=500\n"
+    "load_high=235\n"
+    "load_low=160\n"
+    "hold_ms=2000\n"
+    "spike_pct=20\n"
+    "freeze_on_spike=0\n"
     "protect_io=1\n"
     "pin_little_cores=1\n"
-    "pin_render_big_cores=1\n"
+    "pin_render_big_cores=0\n"
     "thermal_guard=1\n"
     "thermal_limit_c=42\n"
     "log_level=0\n";
@@ -167,7 +169,7 @@ static void resolve_config() {
 }
 
 static void load_cfg() {
-  cfg = {1, 6, -2, 300, 200, 140, 2200, 15, 1, 1, 0, 1, 1, 1, 42};
+  cfg = {1, 4, -2, 500, 235, 160, 2000, 20, 0, 1, 0, 1, 0, 1, 42};
   resolve_config();
   update_log_path();
   FILE *f = fopen(g_conf_path, "re");
@@ -516,7 +518,7 @@ static void *worker(void *) {
     return NULL;
   }
   detect_cores();
-  say(1, "v0.9.0 mulai, core LITTLE=%d big=%d/%d, thermal=%s",
+  say(1, "v0.9.1 mulai, core LITTLE=%d big=%d/%d, thermal=%s",
       has_little ? CPU_COUNT(&little) : 0, has_big ? CPU_COUNT(&big) : 0, ncpu,
       cfg.thermal && !thermal_dead ? "aktif" : "nonaktif");
   double last = now(), cpu = proc_cpu(), scanned = 0, checked = 0, busy = last;
@@ -562,24 +564,29 @@ static void *worker(void *) {
       sample_render(dt, &delay, &usage);
       // masuk di load_high+60, keluar di bawah load_high+30 supaya pin tidak bolak-balik
       bool over = load >= cfg.load_high + (overload ? 30 : 60);
-      // render-bound masuk di 80%, keluar di bawah 70%
-      bool bound = usage >= (render_bound ? 70 : 80);
-      bool chunks = !heat && usage < 45 && load >= cfg.load_high;
-      if (over != overload || bound != render_bound || chunks != loading) {
-        if (bound != render_bound || chunks != loading)
-          say(1, "profil: %s (render %.0f%%)", bound ? "Max-FPS" : chunks ? "muat chunk" : "normal", usage);
-        overload = over;
-        render_bound = bound;
-        loading = chunks;
-        rescan = true;
+      if (over != overload) { overload = over; rescan = true; }
+      // profil dinilai dari EMA, bukan angka mentah satu interval
+      smooth_usage = smooth_usage * 0.65 + usage * 0.35;
+      if (heat) loading = false;  // thermal guard tidak menunggu profile_until
+      if (t >= profile_until) {
+        // render-bound masuk di 82%, keluar di bawah 68%
+        bool bound = smooth_usage >= (render_bound ? 68 : 82);
+        bool chunks = !heat && smooth_usage < 45 && load >= cfg.load_high;
+        if (bound != render_bound || chunks != loading) {
+          render_bound = bound;
+          loading = chunks;
+          profile_until = t + PROFILE_DWELL_S;
+          rescan = true;
+          say(1, "profil: %s (render %.0f%%)", bound ? "Max-FPS" : chunks ? "muat chunk" : "normal", smooth_usage);
+        }
       }
       bool spike = cfg.spike_pct && delay >= cfg.spike_pct;
-      if (spike || bound || load > cfg.load_low) busy = t;
-      if (!engaged && (spike || bound || load >= cfg.load_high)) {
+      if (spike || render_bound || load > cfg.load_low) busy = t;
+      if (!engaged && (spike || render_bound || load >= cfg.load_high)) {
         engaged = rescan = true;
         busy = t;
-        say(1, "AKTIF: CPU %.0f%%, antre %.0f%%, render %.0f%%", load, delay, usage);
-      } else if (engaged && !spike && !bound && load <= cfg.load_low && (t - busy) * 1000 >= cfg.hold_ms) {
+        say(1, "AKTIF: CPU %.0f%%, antre %.0f%%, render %.0f%%", load, delay, smooth_usage);
+      } else if (engaged && !spike && !render_bound && load <= cfg.load_low && (t - busy) * 1000 >= cfg.hold_ms) {
         restore_all();
         say(1, "LEPAS: CPU %.0f%%", load);
       }
