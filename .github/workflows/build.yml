@@ -26,10 +26,10 @@ jobs:
           cp config/chunksched.conf build_pkg/ChunkSched/config/
           cp manifest.json build_pkg/ChunkSched/
           cd build_pkg
-          zip -r ../ChunkSched-0.9.2.levipack ChunkSched
+          zip -r ../ChunkSched-0.9.3.levipack ChunkSched
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ChunkSched-0.9.2
-          path: ChunkSched-0.9.2.levipack
+          name: ChunkSched-0.9.3
+          path: ChunkSched-0.9.3.levipack
           if-no-files-found: error
