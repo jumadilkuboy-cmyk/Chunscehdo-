@@ -1,4 +1,4 @@
-// ChunkSched 0.8.3 - nice + affinity adaptif untuk worker thread, tanpa hook
+// ChunkSched 0.9.0 - nice + affinity adaptif untuk thread render dan worker, tanpa hook
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -23,14 +23,18 @@ extern "C" int __android_log_print(int, const char *, const char *, ...);
 
 #define EXPORT extern "C" __attribute__((visibility("default")))
 #define MAXT 256
-#define MAXHOT 16
+#define MAXHOT 32
+#define FREEZE_NICE 14
+#define BURST_S 0.4      // lama freeze worker berat setelah lonjakan antrean
+#define BURST_GAP_S 0.8  // jeda minimum sebelum freeze lagi, supaya chunk tidak macet terus
 
 struct Cfg {
-  int enabled, nice, poll_ms, load_high, load_low, hold_ms, spike_pct, protect_io, log_level,
-      pin, thermal, limit_c;
+  int enabled, nice, render_nice, poll_ms, load_high, load_low, hold_ms, spike_pct, freeze,
+      protect_io, log_level, pin, pin_big, thermal, limit_c;
 };
-struct Ch { uint64_t start; int tid, orig, set; bool pinned; cpu_set_t mask; };
-struct Hot { uint64_t wait; int tid; };
+// tier: 0 = thread utama/render, 1 = worker umum, 2 = worker berat
+struct Ch { uint64_t start; int tid, orig, set, tier; bool pinned; cpu_set_t mask; };
+struct Hot { uint64_t wait, cpu; int tid; };
 // sama dengan PLModInfo di preloader LeviLauncher (pl/legacy/LegacyMod.h)
 struct ModInfo {
   uint32_t size;
@@ -42,10 +46,13 @@ static Cfg cfg;
 static Ch ch[MAXT];
 static Hot hot[MAXHOT];
 static int nch, nhot, ncpu, heat, task_fd = -1;
-static cpu_set_t little, all_cpus;
-static bool has_little, engaged, used_pin, thermal_dead, overload;
+static int render_floor = -10;  // nice render terendah yang belum ditolak kernel
+static cpu_set_t little, big, all_cpus;
+static bool has_little, has_big, engaged, used_pin, used_big, thermal_dead;
+static bool overload, render_bound, loading;
+static double burst_end, burst_ready;  // burst_end 0 = tidak sedang freeze
 static uint64_t first_tick;
-static uint32_t used_nice;  // bit n = mod pernah memberi nice n
+static uint32_t used_nice, used_boost;  // bit n = mod pernah memberi nice n / -n
 static char g_mod_root[384], g_conf_path[512], g_log_path[512];
 static pthread_t thr;
 static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
@@ -101,14 +108,17 @@ static void update_log_path() {
 
 static const char DEFAULT_CONF[] =
     "enabled=1\n"
-    "nice=3\n"
-    "poll_ms=400\n"
-    "load_high=250\n"
-    "load_low=170\n"
-    "hold_ms=1600\n"
-    "spike_pct=22\n"
+    "nice=6\n"
+    "render_nice=-2\n"
+    "poll_ms=300\n"
+    "load_high=200\n"
+    "load_low=140\n"
+    "hold_ms=2200\n"
+    "spike_pct=15\n"
+    "freeze_on_spike=1\n"
     "protect_io=1\n"
     "pin_little_cores=1\n"
+    "pin_render_big_cores=1\n"
     "thermal_guard=1\n"
     "thermal_limit_c=42\n"
     "log_level=0\n";
@@ -157,17 +167,19 @@ static void resolve_config() {
 }
 
 static void load_cfg() {
-  cfg = {1, 3, 400, 250, 170, 1600, 22, 1, 0, 1, 1, 42};
+  cfg = {1, 6, -2, 300, 200, 140, 2200, 15, 1, 1, 0, 1, 1, 1, 42};
   resolve_config();
   update_log_path();
   FILE *f = fopen(g_conf_path, "re");
   if (!f) { say(0, "config tidak terbaca: %s (pakai bawaan)", strerror(errno)); return; }
   static const struct { const char *key; int Cfg::*field; int lo, hi; } keys[] = {
       {"enabled", &Cfg::enabled, 0, 1},       {"nice", &Cfg::nice, 1, 10},
+      {"render_nice", &Cfg::render_nice, -10, 0},
       {"poll_ms", &Cfg::poll_ms, 100, 5000},  {"load_high", &Cfg::load_high, 20, 1600},
       {"load_low", &Cfg::load_low, 10, 1600}, {"hold_ms", &Cfg::hold_ms, 0, 60000},
-      {"spike_pct", &Cfg::spike_pct, 0, 90},  {"protect_io", &Cfg::protect_io, 0, 1},
-      {"log_level", &Cfg::log_level, 0, 2},   {"pin_little_cores", &Cfg::pin, 0, 1},
+      {"spike_pct", &Cfg::spike_pct, 0, 90},  {"freeze_on_spike", &Cfg::freeze, 0, 1},
+      {"protect_io", &Cfg::protect_io, 0, 1}, {"log_level", &Cfg::log_level, 0, 2},
+      {"pin_little_cores", &Cfg::pin, 0, 1},  {"pin_render_big_cores", &Cfg::pin_big, 0, 1},
       {"thermal_guard", &Cfg::thermal, 0, 1}, {"thermal_limit_c", &Cfg::limit_c, 30, 90}};
   char line[128], key[32];
   int val;
@@ -181,11 +193,12 @@ static void load_cfg() {
   say(0, "config: %s", g_conf_path);
 }
 
-static void detect_little() {
+static void detect_cores() {
   ncpu = (int)sysconf(_SC_NPROCESSORS_CONF);
   if (ncpu > CPU_SETSIZE) ncpu = CPU_SETSIZE;
   long freq[CPU_SETSIZE] = {0}, mn = 0, mx = 0;
   CPU_ZERO(&little);
+  CPU_ZERO(&big);
   CPU_ZERO(&all_cpus);
   for (int i = 0; i < ncpu; i++) {
     CPU_SET(i, &all_cpus);
@@ -196,9 +209,11 @@ static void detect_little() {
     if (freq[i] > 0 && (!mn || freq[i] < mn)) mn = freq[i];
     if (freq[i] > mx) mx = freq[i];
   }
-  has_little = mn && mx > mn;
-  for (int i = 0; has_little && i < ncpu; i++)
+  has_little = has_big = mn && mx > mn;
+  for (int i = 0; has_little && i < ncpu; i++) {
     if (freq[i] == mn) CPU_SET(i, &little);
+    if (freq[i] == mx) CPU_SET(i, &big);
+  }
 }
 
 static bool read_long(const char *path, long *v) {
@@ -224,7 +239,7 @@ static int thermal_c() {
   return 0;
 }
 
-struct Th { uint64_t start; int nice; char name[16]; };
+struct Th { uint64_t start, cpu; int nice; char name[16]; };  // cpu = utime + stime
 
 static bool read_thread(int tid, Th *t) {
   char p[32], b[512];
@@ -237,8 +252,11 @@ static bool read_thread(int tid, Th *t) {
   memcpy(t->name, a + 1, len);
   t->name[len] = 0;
   char *s = z + 2;
+  t->cpu = 0;
+  t->nice = 0;
   for (int field = 3; s && *s; field++) {
-    if (field == 19) t->nice = atoi(s);
+    if (field == 14 || field == 15) t->cpu += strtoull(s, NULL, 10);
+    else if (field == 19) t->nice = atoi(s);
     else if (field == 22) { t->start = strtoull(s, NULL, 10); return true; }
     s = strchr(s, ' ');
     if (s) s++;
@@ -276,12 +294,21 @@ static void restore_one(const Ch &c, const Th &t) {
     sched_setaffinity(c.tid, sizeof(cpu_set_t), &all_cpus);
 }
 
+// Nice negatif juga dipakai Android sendiri (mis. -2 = foreground), jadi dianggap warisan
+// hanya kalau affinity-nya ikut terwarisi (bila pin big memang dipakai).
+static bool inherited_nice(int nice, bool on_big) {
+  if (nice > 0) return used_nice >> nice & 1;
+  return nice < 0 && (used_boost >> -nice & 1) && (on_big || !used_big);
+}
+
 // Thread baru mewarisi nice/affinity induknya; batalkan warisan dari mod.
 static void undo_inherited(int tid, const Th &t) {
   if (!first_tick || t.start < first_tick) return;
-  if (t.nice > 0 && (used_nice >> t.nice & 1)) setpriority(PRIO_PROCESS, tid, 0);
   cpu_set_t m;
-  if (used_pin && !sched_getaffinity(tid, sizeof m, &m) && CPU_EQUAL(&m, &little))
+  bool got = (used_pin || used_big) && !sched_getaffinity(tid, sizeof m, &m);
+  bool on_big = got && used_big && CPU_EQUAL(&m, &big);
+  if (inherited_nice(t.nice, on_big)) setpriority(PRIO_PROCESS, tid, 0);
+  if (on_big || (got && used_pin && CPU_EQUAL(&m, &little)))
     sched_setaffinity(tid, sizeof(cpu_set_t), &all_cpus);
 }
 
@@ -301,8 +328,9 @@ static void restore_all() {
   }
   if (d) closedir(d);
   first_tick = 0;
-  engaged = used_pin = false;
-  used_nice = 0;
+  engaged = used_pin = used_big = false;
+  used_nice = used_boost = 0;
+  burst_end = 0;
 }
 
 // Lepas thread yang sudah dilacak tetapi namanya berubah jadi bukan worker.
@@ -315,20 +343,42 @@ static void release(int tid, const Th &t) {
     }
 }
 
+static int worker_nice(int tier) {
+  int want = cfg.nice + (tier == 2 ? 2 : 0) + (heat ? 2 : 0) - (loading ? 2 : 0);
+  if (tier == 2 && burst_end && want < FREEZE_NICE) want = FREEZE_NICE;
+  return clampi(want, 0, 15);
+}
+
+// Untuk thread render: kalau RLIMIT_NICE menolak, naik satu tingkat ke arah 0. Batas yang
+// ditolak diingat, jadi tidak dicoba ulang dan tidak membanjiri log.
+static void set_nice(Ch &c, int target, const char *name) {
+  while (setpriority(PRIO_PROCESS, c.tid, target)) {
+    if (c.tier || (errno != EACCES && errno != EPERM) || target >= c.orig) return;
+    render_floor = ++target;
+    say(1, "nice %d ditolak, thread render memakai minimal %d", target - 1, target);
+    if (target == c.set) return;
+  }
+  c.set = target;
+  if (target != c.orig) {
+    if (target > 0) used_nice |= 1u << target;
+    else if (target < 0) used_boost |= 1u << -target;
+  }
+  say(2, "nice %d tier %d: %s (%d)", target, c.tier, name, c.tid);
+}
+
 static void apply(int tid, const Th &t, int tier) {
-  int want = cfg.nice + (tier == 2 ? 2 : 0) + (heat ? 2 : 0);
-  if (want > 15) want = 15;
   Ch *c = NULL;
   for (int i = 0; i < nch; i++)
     if (ch[i].tid == tid && ch[i].start == t.start) c = &ch[i];
   if (!c) {
     if (nch == MAXT) return;
     c = &ch[nch];
-    *c = Ch{t.start, tid, t.nice, t.nice, false, {}};
+    *c = Ch{t.start, tid, t.nice, t.nice, tier, false, {}};
     if (sched_getaffinity(tid, sizeof(cpu_set_t), &c->mask)) c->mask = all_cpus;
     if (first_tick && t.start >= first_tick) {  // nilai warisan bukan nilai asli
-      if (t.nice > 0 && (used_nice >> t.nice & 1)) c->orig = 0;
-      if (used_pin && CPU_EQUAL(&c->mask, &little)) { c->mask = all_cpus; c->pinned = true; }
+      bool on_big = used_big && CPU_EQUAL(&c->mask, &big);
+      if (inherited_nice(t.nice, on_big)) c->orig = 0;
+      if (on_big || (used_pin && CPU_EQUAL(&c->mask, &little))) { c->mask = all_cpus; c->pinned = true; }
     }
     nch++;
     if (!first_tick) {
@@ -337,16 +387,27 @@ static void apply(int tid, const Th &t, int tier) {
       first_tick = (uint64_t)((ts.tv_sec + ts.tv_nsec / 1e9) * sysconf(_SC_CLK_TCK));
     }
   }
-  if (c->orig >= 0 && t.nice == c->set) {
-    int target = want > c->orig ? want : c->orig;
-    if (target != c->set && !setpriority(PRIO_PROCESS, tid, target)) {
-      c->set = target;
-      if (target != c->orig) used_nice |= 1u << target;
-      say(2, "nice %d tier %d: %s (%d)", target, tier, t.name, tid);
+  c->tier = tier;  // thread baru bisa berganti nama: render <-> worker
+  bool render = !tier;
+  if (t.nice == c->set) {  // jangan timpa perubahan dari game/sistem
+    int target = c->orig;
+    if (render) {  // tidak pernah menurunkan prioritas asli
+      int want = cfg.render_nice > render_floor ? cfg.render_nice : render_floor;
+      if (want < target) target = want;
+    } else if (c->orig >= 0) {
+      int want = worker_nice(tier);
+      if (want > target) target = want;
     }
+    if (target != c->set) set_nice(*c, target, t.name);
   }
-  if (cfg.pin && has_little && (heat || (overload && tier == 2))) {
-    if (!sched_setaffinity(tid, sizeof(cpu_set_t), &little)) c->pinned = used_pin = true;
+  bool pin = render ? cfg.pin_big && has_big
+                    : cfg.pin && has_little &&
+                          (heat || (tier == 2 && (burst_end || render_bound || (overload && !loading))));
+  if (pin && !sched_setaffinity(tid, sizeof(cpu_set_t), render ? &big : &little)) {
+    if (render && !c->pinned) say(2, "core big: %s (%d)", t.name, tid);
+    c->pinned = true;
+    if (render) used_big = true;
+    else used_pin = true;
   } else if (c->pinned && (!sched_setaffinity(tid, sizeof(cpu_set_t), &c->mask) ||
                            !sched_setaffinity(tid, sizeof(cpu_set_t), &all_cpus))) {
     c->pinned = false;
@@ -364,18 +425,18 @@ static void scan(DIR *d) {
     Th t;
     if (tid <= 0 || !read_thread(tid, &t)) continue;
     int tier = worker_tier(t.name, tid);
-    if (tier) {
-      if (engaged) apply(tid, t, tier);
-      continue;
-    }
-    release(tid, t);
-    if (!is_main_render(t.name, tid)) continue;
-    undo_inherited(tid, t);
-    if (nhot < MAXHOT) {
-      hot[nhot] = {UINT64_MAX, tid};
+    bool render = !tier && is_main_render(t.name, tid);
+    if (render && nhot < MAXHOT) {
+      hot[nhot] = {UINT64_MAX, UINT64_MAX, tid};
       for (int i = 0; i < nold; i++)
-        if (old[i].tid == tid) hot[nhot].wait = old[i].wait;
+        if (old[i].tid == tid) hot[nhot] = old[i];
       nhot++;
+    }
+    if (tier || render) {
+      if (engaged) apply(tid, t, tier);
+    } else {
+      release(tid, t);
+      undo_inherited(tid, t);
     }
   }
   for (int i = 0; i < nch; i++) {
@@ -385,20 +446,30 @@ static void scan(DIR *d) {
   nch = keep;
 }
 
-static double main_delay(double dt) {
-  double worst = 0;
+// Nilai terbesar di antara thread utama/render, dalam persen dari dt:
+// delay = waktu antre scheduler, usage = waktu CPU (100 = satu core penuh).
+static void sample_render(double dt, double *delay, double *usage) {
+  double hz = (double)sysconf(_SC_CLK_TCK);
+  *delay = *usage = 0;
   for (int i = 0; i < nhot; i++) {
+    Th t;
+    if (read_thread(hot[i].tid, &t)) {
+      if (hot[i].cpu != UINT64_MAX && t.cpu >= hot[i].cpu) {
+        double pct = (t.cpu - hot[i].cpu) * 100 / hz / dt;
+        if (pct > *usage) *usage = pct;
+      }
+      hot[i].cpu = t.cpu;
+    }
     char p[32], b[96], *s;
     snprintf(p, sizeof p, "%d/schedstat", hot[i].tid);
     if (read_at(task_fd, p, b, sizeof b) <= 0 || !(s = strchr(b, ' '))) continue;
     uint64_t w = strtoull(s + 1, NULL, 10);
     if (hot[i].wait != UINT64_MAX && w >= hot[i].wait) {
       double pct = (w - hot[i].wait) / 1e7 / dt;
-      if (pct > worst) worst = pct;
+      if (pct > *delay) *delay = pct;
     }
     hot[i].wait = w;
   }
-  return worst;
 }
 
 static bool wait_ms(int ms) {
@@ -412,6 +483,13 @@ static bool wait_ms(int ms) {
   bool go = !stopping;
   pthread_mutex_unlock(&mtx);
   return go;
+}
+
+// Tidur sampai pengukuran berikutnya, atau lebih cepat kalau freeze berakhir dulu.
+static int next_wait(double due) {
+  if (burst_end && burst_end < due) due = burst_end;
+  double ms = (due - now()) * 1000;
+  return ms > 0 ? (int)ms + 1 : 1;
 }
 
 static uint64_t conf_stamp() {
@@ -437,11 +515,12 @@ static void *worker(void *) {
     closedir(d);
     return NULL;
   }
-  detect_little();
-  say(1, "v0.8.3 mulai, core LITTLE=%d/%d, thermal=%s",
-      has_little ? CPU_COUNT(&little) : 0, ncpu, cfg.thermal && !thermal_dead ? "aktif" : "nonaktif");
+  detect_cores();
+  say(1, "v0.9.0 mulai, core LITTLE=%d big=%d/%d, thermal=%s",
+      has_little ? CPU_COUNT(&little) : 0, has_big ? CPU_COUNT(&big) : 0, ncpu,
+      cfg.thermal && !thermal_dead ? "aktif" : "nonaktif");
   double last = now(), cpu = proc_cpu(), scanned = 0, checked = 0, busy = last;
-  while (wait_ms(cfg.poll_ms)) {
+  while (wait_ms(next_wait(last + cfg.poll_ms / 1000.0))) {
     uint64_t s = conf_stamp();
     if (s && s != stamp) {
       stamp = s;
@@ -450,44 +529,68 @@ static void *worker(void *) {
       say(1, "config dimuat ulang");
       checked = 0;
     }
-    double t = now(), c = proc_cpu(), dt = t - last;
-    if (dt <= 0) continue;
-    double load = (c - cpu) * 100 / dt;
-    last = t;
-    cpu = c;
-    if (!cfg.enabled) {
-      if (engaged) restore_all();
-      continue;
-    }
+    double t = now(), dt = t - last;
     bool rescan = false;
-    if (!cfg.thermal || thermal_dead) heat = 0;
-    else if (t - checked >= 3) {
-      checked = t;
-      int temp = thermal_c();
-      if (thermal_dead) {
-        rescan = heat != 0;
-        heat = 0;
-        say(0, "sensor suhu tidak terbaca, thermal_guard dimatikan");
-      } else if (temp > 0) {
-        int h = temp >= cfg.limit_c || (heat && temp >= cfg.limit_c - 1);
-        if (h != heat) { heat = h; rescan = true; say(1, "suhu %d C, thermal %s", temp, h ? "AKTIF" : "normal"); }
+    if (burst_end && t >= burst_end) {  // freeze selesai, kembali ke nice normal
+      burst_end = 0;
+      rescan = true;
+      say(2, "freeze selesai");
+    }
+    if (dt >= cfg.poll_ms / 1000.0) {  // bangun di akhir freeze saja tidak ikut mengukur
+      double c = proc_cpu();
+      double load = (c - cpu) * 100 / dt;
+      last = t;
+      cpu = c;
+      if (!cfg.enabled) {
+        if (engaged) restore_all();
+        continue;
+      }
+      if (!cfg.thermal || thermal_dead) heat = 0;
+      else if (t - checked >= 3) {
+        checked = t;
+        int temp = thermal_c();
+        if (thermal_dead) {
+          rescan |= heat != 0;
+          heat = 0;
+          say(0, "sensor suhu tidak terbaca, thermal_guard dimatikan");
+        } else if (temp > 0) {
+          int h = temp >= cfg.limit_c || (heat && temp >= cfg.limit_c - 1);
+          if (h != heat) { heat = h; rescan = true; say(1, "suhu %d C, thermal %s", temp, h ? "AKTIF" : "normal"); }
+        }
+      }
+      double delay, usage;
+      sample_render(dt, &delay, &usage);
+      // masuk di load_high+60, keluar di bawah load_high+30 supaya pin tidak bolak-balik
+      bool over = load >= cfg.load_high + (overload ? 30 : 60);
+      // render-bound masuk di 80%, keluar di bawah 70%
+      bool bound = usage >= (render_bound ? 70 : 80);
+      bool chunks = !heat && usage < 45 && load >= cfg.load_high;
+      if (over != overload || bound != render_bound || chunks != loading) {
+        if (bound != render_bound || chunks != loading)
+          say(1, "profil: %s (render %.0f%%)", bound ? "Max-FPS" : chunks ? "muat chunk" : "normal", usage);
+        overload = over;
+        render_bound = bound;
+        loading = chunks;
+        rescan = true;
+      }
+      bool spike = cfg.spike_pct && delay >= cfg.spike_pct;
+      if (spike || bound || load > cfg.load_low) busy = t;
+      if (!engaged && (spike || bound || load >= cfg.load_high)) {
+        engaged = rescan = true;
+        busy = t;
+        say(1, "AKTIF: CPU %.0f%%, antre %.0f%%, render %.0f%%", load, delay, usage);
+      } else if (engaged && !spike && !bound && load <= cfg.load_low && (t - busy) * 1000 >= cfg.hold_ms) {
+        restore_all();
+        say(1, "LEPAS: CPU %.0f%%", load);
+      }
+      if (engaged && spike && cfg.freeze && t >= burst_ready) {
+        burst_end = t + BURST_S;
+        burst_ready = burst_end + BURST_GAP_S;
+        rescan = true;
+        say(2, "freeze worker berat: antre %.0f%%", delay);
       }
     }
-    // masuk di load_high+60, keluar di bawah load_high+30 supaya pin tidak bolak-balik
-    bool over = load >= cfg.load_high + (overload ? 30 : 60);
-    if (over != overload) { overload = over; rescan = true; }
-    double delay = cfg.spike_pct ? main_delay(dt) : 0;
-    bool spike = cfg.spike_pct && delay >= cfg.spike_pct;
-    if (spike || load > cfg.load_low) busy = t;
-    if (!engaged && (spike || load >= cfg.load_high)) {
-      engaged = rescan = true;
-      busy = t;
-      say(1, "AKTIF: CPU %.0f%%, antre %.0f%%", load, delay);
-    } else if (engaged && !spike && load <= cfg.load_low && (t - busy) * 1000 >= cfg.hold_ms) {
-      restore_all();
-      say(1, "LEPAS: CPU %.0f%%", load);
-    }
-    if (rescan || t - scanned >= (engaged ? 1.0 : 5.0)) {
+    if (cfg.enabled && (rescan || t - scanned >= (engaged ? 1.0 : 5.0))) {
       scan(d);
       scanned = t;
     }
