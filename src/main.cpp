@@ -38,7 +38,7 @@ struct Cfg {
       protect_io, log_level, pin, pin_big, thermal, limit_c;
 };
 // tier: 0 = thread utama/render, 1 = worker umum, 2 = worker berat
-struct Ch { uint64_t start; int tid, orig, set, tier; bool pinned; cpu_set_t mask; };
+struct Ch { uint64_t start; int tid, orig, set, tier; bool pinned; cpu_set_t mask; uint32_t seen; };
 struct Hot { uint64_t wait, cpu; int tid; };
 struct Snap { uint64_t start, cpu; int tid; };
 struct Rem { uint64_t start; int tid; };
@@ -53,6 +53,7 @@ static Cfg cfg;
 static Ch ch[MAXT];
 static Hot hot[MAXHOT];
 static int nch, nhot, ncpu, heat, task_fd = -1;
+static uint32_t scan_gen;  // nomor putaran scan(); Ch::seen == scan_gen berarti thread terlihat di putaran ini
 static int render_floor = -10;  // nice render terendah yang belum ditolak kernel
 static cpu_set_t little, big, all_cpus;
 static bool has_little, has_big, engaged, used_pin, used_big, thermal_dead;
@@ -257,7 +258,9 @@ static int thermal_c() {
 
 struct Th { uint64_t start, cpu; int nice, core; char name[16]; };  // cpu = utime + stime
 
-static bool read_thread(int tid, Th *t) {
+// want_core: parse sampai field 39 (core terakhir) hanya untuk laporan diagnosa; jalur biasa
+// berhenti di field 22 (start), jadi tidak menelusuri belasan field yang tidak dipakai.
+static bool read_thread(int tid, Th *t, bool want_core = false) {
   char p[32], b[512];
   snprintf(p, sizeof p, "%d/stat", tid);
   if (read_at(task_fd, p, b, sizeof b) <= 0) return false;
@@ -275,7 +278,11 @@ static bool read_thread(int tid, Th *t) {
   for (int field = 3; s && *s; field++) {
     if (field == 14 || field == 15) t->cpu += strtoull(s, NULL, 10);
     else if (field == 19) t->nice = atoi(s);
-    else if (field == 22) { t->start = strtoull(s, NULL, 10); ok = true; }
+    else if (field == 22) {
+      t->start = strtoull(s, NULL, 10);
+      ok = true;
+      if (!want_core) break;
+    }
     else if (field == 39) { t->core = atoi(s); break; }
     s = strchr(s, ' ');
     if (s) s++;
@@ -430,7 +437,7 @@ static void apply(int tid, const Th &t, int tier) {
   if (!c) {
     if (nch == MAXT) return;
     c = &ch[nch];
-    *c = Ch{t.start, tid, t.nice, t.nice, tier, false, {}};
+    *c = Ch{t.start, tid, t.nice, t.nice, tier, false, {}, scan_gen};
     if (sched_getaffinity(tid, sizeof(cpu_set_t), &c->mask)) c->mask = all_cpus;
     if (first_tick && t.start >= first_tick) {  // nilai warisan bukan nilai asli
       bool on_big = used_big && CPU_EQUAL(&c->mask, &big);
@@ -444,6 +451,7 @@ static void apply(int tid, const Th &t, int tier) {
       first_tick = (uint64_t)((ts.tv_sec + ts.tv_nsec / 1e9) * sysconf(_SC_CLK_TCK));
     }
   }
+  c->seen = scan_gen;
   c->tier = tier;  // thread baru bisa berganti nama: render <-> worker
   bool render = !tier;
   if (t.nice == c->set) {  // jangan timpa perubahan dari game/sistem
@@ -476,6 +484,7 @@ static void scan(DIR *d) {
   int nold = nhot, keep = 0;
   memcpy(old, hot, sizeof hot);
   nhot = 0;
+  scan_gen++;
   rewinddir(d);
   while (dirent *e = readdir(d)) {
     int tid = atoi(e->d_name);
@@ -496,9 +505,12 @@ static void scan(DIR *d) {
       undo_inherited(tid, t);
     }
   }
+  // Thread yang baru saja diproses apply() pasti masih hidup. Hanya yang tidak terlihat di
+  // putaran ini (mati, atau terlewat readdir) diperiksa ulang ke /proc sebelum dibuang.
   for (int i = 0; i < nch; i++) {
     Th t;
-    if (read_thread(ch[i].tid, &t) && t.start == ch[i].start) ch[keep++] = ch[i];
+    if (ch[i].seen == scan_gen || (read_thread(ch[i].tid, &t) && t.start == ch[i].start))
+      ch[keep++] = ch[i];
   }
   nch = keep;
 }
@@ -540,7 +552,7 @@ static void report_top(DIR *d, double t) {
   while (dirent *e = readdir(d)) {
     int tid = atoi(e->d_name);
     Th th;
-    if (tid <= 0 || !read_thread(tid, &th)) continue;
+    if (tid <= 0 || !read_thread(tid, &th, true)) continue;
     total++;
     if (nnext < MAXSNAP) next[nnext++] = {th.start, th.cpu, tid};
     if (!snap_at) continue;  // putaran pertama hanya mencatat titik awal
